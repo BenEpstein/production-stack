@@ -235,6 +235,7 @@ def parse_args():
             "prefixaware",
             "disaggregated_prefill",
             "disaggregated_prefill_orchestrated",
+            "loadaware",
         ],
         help="The routing logic to use",
     )

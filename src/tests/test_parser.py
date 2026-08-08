@@ -193,6 +193,58 @@ def test_parse_args_log_format_defaults_to_text(
     assert args.log_format == "text"
 
 
+def test_parse_args_accepts_loadaware_routing_logic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            sys.argv[0],
+            "--service-discovery",
+            "static",
+            "--static-backends",
+            "http://localhost:8000",
+            "--static-models",
+            "m1",
+            "--routing-logic",
+            "loadaware",
+        ],
+    )
+    args = parser.parse_args()
+    assert args.routing_logic == "loadaware"
+
+
+def test_parse_args_accepts_every_routing_logic_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`choices` is a hard-coded literal list, not derived from `RoutingLogic`,
+    so a new enum member is unreachable until it is listed in the parser too."""
+    from vllm_router.routers.routing_logic import RoutingLogic
+
+    for member in RoutingLogic:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                sys.argv[0],
+                "--service-discovery",
+                "static",
+                "--static-backends",
+                "http://localhost:8000",
+                "--static-models",
+                "m1",
+                "--routing-logic",
+                member.value,
+                # required by validate_args for "session"; harmless elsewhere
+                "--session-key",
+                "x-user-id",
+            ],
+        )
+        args = parser.parse_args()
+        assert args.routing_logic == member.value
+
+
 def test_parse_args_log_format_accepts_json(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         sys,
