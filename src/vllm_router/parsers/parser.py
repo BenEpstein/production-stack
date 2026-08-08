@@ -235,6 +235,10 @@ def parse_args():
             "prefixaware",
             "disaggregated_prefill",
             "disaggregated_prefill_orchestrated",
+            # LOADAWARE PATCH: these choices are hard-coded literals rather
+            # than derived from `RoutingLogic`, so a new enum member is not
+            # reachable until it is listed here too.
+            "loadaware",
         ],
         help="The routing logic to use",
     )

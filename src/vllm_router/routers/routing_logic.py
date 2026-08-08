@@ -17,6 +17,7 @@ import asyncio
 import concurrent.futures
 import enum
 import math
+import os  # LOADAWARE PATCH: beta is read from the environment
 import random
 import threading
 import uuid
@@ -56,6 +57,42 @@ class RoutingLogic(str, enum.Enum):
     PREFIXAWARE = "prefixaware"
     DISAGGREGATED_PREFILL = "disaggregated_prefill"
     DISAGGREGATED_PREFILL_ORCHESTRATED = "disaggregated_prefill_orchestrated"
+    LOADAWARE = "loadaware"  # LOADAWARE PATCH: our placement policy
+
+
+# LOADAWARE PATCH: the single tunable parameter of the `loadaware` placement
+# policy. See `LoadAwareRouter` for the score it weights and for how it is
+# overridden.
+#
+# There is no `alpha`. An argmax is invariant under positive scaling, so
+# `alpha * benefit - beta * load` and `benefit - (beta/alpha) * load` are the
+# same policy: alpha and beta were never two parameters, only their ratio.
+#
+# beta = 1.0 reads as: an endpoint sitting 100% above fleet-average load is
+# docked one full cache hit's worth of preference. That statement mentions no
+# hardware, model, request rate or fleet size, which is what makes it a
+# defensible default rather than a number calibrated on one cluster.
+DEFAULT_LOADAWARE_BETA = 1.0
+
+
+def loadaware_param(env_name: str, override: Optional[float], default: float) -> float:
+    """LOADAWARE PATCH: resolve one tunable — explicit kwarg > env var > default.
+
+    The router's argument parser is in a different file (`parsers/parser.py`),
+    so reading the environment keeps `loadaware` a **one-file** change and lets
+    the value be tuned again on a running deployment. The keyword argument is still
+    honoured first so a future CLI flag needs no change here.
+    """
+    if override is not None:
+        return float(override)
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(f"Ignoring non-numeric {env_name}={raw!r}, using {default}")
+        return default
 
 
 class RoutingInterface(metaclass=SingletonABCMeta):
@@ -428,6 +465,355 @@ class KvawareRouter(RoutingInterface):
             return self.instance_id_to_ip[queried_instance_ids[0]]
 
 
+class LoadAwareRouter(KvawareRouter):
+    """LOADAWARE PATCH: KV-cache-aware placement that also weighs live load.
+
+    `kvaware` maximizes cache-hit benefit alone: it takes the *first* instance
+    reported in `layout_info` and sends the request there however busy that
+    instance is. `loadaware` scores **every** endpoint
+
+        score(i) = matched_tokens(i) / prompt_tokens  -  beta * relative_load(i)
+
+        relative_load(i) = (load(i) - mean_load) / max(1, mean_load)
+
+    and routes to the argmax, so a warm-but-saturated instance can lose to a
+    cold-but-idle one. It subclasses `KvawareRouter` and overrides only the
+    selection step; `KvawareRouter` itself must stay **byte-identical**, so
+    `kvaware` behaviour is unchanged by this patch.
+
+    Four deliberate departures from `kvaware`:
+
+    1. **Benefit is normalized** to the fraction of the prompt already cached
+       ([0, 1]) rather than a raw token count. Raw counts make beta scale with
+       prompt length, so one beta would mean different policies for a 500- and
+       a 4000-token prompt - unusable for a beta sensitivity sweep.
+    2. **Load is normalized too**, against the fleet's own mean, and this is
+       what lets a single beta ship. An absolute in-flight count has no bounded
+       scale: it depends on request rate, prompt length and GPU, so the same
+       beta is a different policy on every deployment. Concretely: a beta
+       tuned on a fleet whose busiest engine runs a handful of in-flight
+       requests yields, on a fleet running hundreds, a load penalty far past
+       the benefit term's cap of 1.0, so the cache stops mattering entirely and
+       placement silently collapses to least-loaded - a failure with nothing in
+       the logs to announce it. The
+       denominator is clamped at 1 so that a fleet which is essentially idle
+       reports no imbalance to act on: at mean load 0.2 a single in-flight
+       request is not a 400%-overloaded engine.
+    3. **Every endpoint is scored**, not only the holders in `layout_info`. An
+       endpoint absent from `layout_info` scores benefit 0 - that is what makes
+       "cold but idle beats warm but loaded" expressible at all.
+    4. **`kv_aware_threshold` is not applied.** Upstream needs that band because
+       it cannot weigh a small match against anything; the argmax can (a small
+       match simply loses to load). Keeping the band would also route every
+       sub-threshold prompt by QPS in *both* arms, turning that slice of the
+       workload into an identical no-op comparison. The parameter is still
+       accepted and forwarded to `KvawareRouter` for interface compatibility.
+
+    The fallback is unchanged: when the Controller reports **no** holder at all,
+    placement degrades to the upstream session-hash / QPS route.
+    """
+
+    def __init__(
+        self,
+        lmcache_controller_port: int,
+        session_key: str,
+        kv_aware_threshold: int = 2000,
+        lmcache_health_check_interval: int = 5,
+        lmcache_worker_timeout: int = 30,
+        lmcache_controller_reply_port: Optional[int] = None,
+        lmcache_controller_heartbeat_port: Optional[int] = None,
+        loadaware_beta: Optional[float] = None,
+    ):
+        super().__init__(
+            lmcache_controller_port=lmcache_controller_port,
+            session_key=session_key,
+            kv_aware_threshold=(
+                kv_aware_threshold if kv_aware_threshold is not None else 2000
+            ),
+            lmcache_health_check_interval=lmcache_health_check_interval,
+            lmcache_worker_timeout=lmcache_worker_timeout,
+            lmcache_controller_reply_port=lmcache_controller_reply_port,
+            lmcache_controller_heartbeat_port=lmcache_controller_heartbeat_port,
+        )
+        #: Weight on the load penalty, in units of "full cache hits per 100%
+        #: above fleet-average load". The benefit term carries an implicit
+        #: weight of 1; see the module-level default for why there is no alpha.
+        self.beta = loadaware_param(
+            "LOADAWARE_BETA", loadaware_beta, DEFAULT_LOADAWARE_BETA
+        )
+        logger.info(f"Initialized LoadAwareRouter with beta={self.beta}")
+
+    @staticmethod
+    def load_penalty(request_stats: Dict[str, RequestStats], url: str) -> int:
+        """In-flight requests on `url` — prefilling plus decoding.
+
+        `request_stats` is the fresh, event-driven stats source (the scraped
+        `engine_stats` lags by `--engine-stats-interval`). A URL missing from it
+        has served no requests yet, which is load 0 — the same reading
+        `_qps_routing` gives an unseen endpoint.
+        """
+        stats = request_stats.get(url) if request_stats else None
+        if stats is None:
+            return 0
+        return stats.in_prefill_requests + stats.in_decoding_requests
+
+    @classmethod
+    def relative_loads(
+        cls, request_stats: Dict[str, RequestStats], endpoints: List[EndpointInfo]
+    ) -> Dict[str, float]:
+        """Each endpoint's load as a signed fraction of the fleet mean.
+
+        `(load - mean) / max(1, mean)`, so 0.0 is "average", +1.0 is "twice the
+        fleet average" and -1.0 is "idle while the fleet is busy". The fleet
+        mean is recomputed per request from the same live `request_stats` the
+        raw counts come from, which is what makes `beta` self-calibrating: the
+        router measures its own scale instead of inheriting one from whoever
+        tuned it last.
+
+        Clamping the denominator at 1 keeps a near-idle fleet quiet. Without it
+        a mean of 0.1 turns one in-flight request into `relative_load = 9.0`,
+        and the policy would thrash on noise at exactly the load level where
+        there is nothing worth balancing.
+        """
+        loads = {
+            endpoint.url: cls.load_penalty(request_stats, endpoint.url)
+            for endpoint in endpoints
+        }
+        if not loads:
+            return {}
+        mean = sum(loads.values()) / len(loads)
+        return {url: (load - mean) / max(1.0, mean) for url, load in loads.items()}
+
+    def score_endpoint(
+        self, matched_tokens: int, prompt_tokens: int, relative_load: float
+    ) -> float:
+        """`cache_hit_benefit - beta * relative_load` for one endpoint.
+
+        Both terms are dimensionless: benefit is a fraction of *this prompt*,
+        relative_load a fraction of *this fleet's* mean. So beta is a pure
+        exchange rate between the two and carries no unit from the deployment.
+
+        With two engines the arithmetic is worth stating. One engine at +r
+        forces the other to -r, so the load gap is `2 * beta * r` and a full
+        cache hit is exactly cancelled at `r = 1/(2*beta)`; at the default
+        beta = 1.0 that crossover is r = 0.5. Larger fleets dilute the gap, so
+        the per-endpoint reading in the module-level default is the one that
+        generalizes.
+
+        `matched_tokens` can come back LARGER than `prompt_tokens` - a match has
+        been observed longer than the prompt, consistent with `layout_info`
+        rounding up to LMCache's 256-token chunk boundary, though that has not
+        been confirmed. That is what the `min()` guard is for - without it
+        `benefit` would exceed 1.0 and outrank a genuine full hit.
+
+        `matched_tokens` is not exported as a metric; it surfaces only in
+        `select_url`'s debug log, so the realized range of benefit is not
+        observable at INFO log level. Do not quote a realized ceiling.
+        """
+        benefit = min(matched_tokens, prompt_tokens) / max(prompt_tokens, 1)
+        return benefit - self.beta * relative_load
+
+    def matched_tokens_by_url(self, layout_info: Dict) -> Dict[str, int]:
+        """Re-key the Controller's answer from instance_id to engine URL.
+
+        One URL can carry two instance_ids: a restarted engine registers under a
+        fresh id while the dead one lingers both in this bridge and in the
+        Controller's `kv_pool`, which only drops an instance on an explicit
+        deregister — so `lookup()` can still name the dead id as a holder.
+
+        Only the **live** id may be credited: the restarted engine came back with
+        an empty cache, so the dead id's match is phantom. Inverting the bridge
+        resolves it — dicts preserve insertion order and `refresh_instance_map`
+        appends ids as it learns them, so the last id written for a URL is the
+        live one. Credit rides on that id alone; if it reports nothing, the URL
+        scores no benefit, which is right once the bridge has caught up.
+
+        **Residual window:** the bridge only learns the fresh id when it appears
+        in some `layout_info`, i.e. after the restarted engine admits its first
+        chunk. Until then the dead id is the only one mapped and its match still
+        reads as credit. Closing that would mean an unconditional Controller
+        round-trip per request on a path that already blocks the event loop
+        (production-stack#1016), so the operational answer stands instead:
+        verify the instance registry before a run and do not restart engines
+        mid-run. `kvaware` has the same hole and routes purely on that credit.
+        """
+        url_to_instance = {url: iid for iid, url in self.instance_id_to_ip.items()}
+        matched = {}
+        for url, instance_id in url_to_instance.items():
+            info = layout_info.get(instance_id)
+            if info is not None:
+                matched[url] = info[1]
+        return matched
+
+    def select_url(
+        self,
+        endpoints: List[EndpointInfo],
+        request_stats: Dict[str, RequestStats],
+        layout_info: Dict,
+        prompt_tokens: int,
+    ) -> Optional[str]:
+        """The placement decision. Pure: no I/O, no awaits — see tests/.
+
+        `layout_info` is keyed by instance_id and `request_stats` by engine URL;
+        `self.instance_id_to_ip` bridges them, so it must be populated for
+        *every* endpoint before this runs (`refresh_instance_map`).
+
+        Ties are broken by lexicographic URL so that a run is reproducible;
+        returns None if there is nothing to route to, which the caller turns
+        into the upstream fallback.
+        """
+        matched_by_url = self.matched_tokens_by_url(layout_info)
+        relative = self.relative_loads(request_stats, endpoints)
+        best_url = None
+        best_score = -math.inf
+        for info in sorted(endpoints, key=lambda e: e.url):
+            matched_tokens = matched_by_url.get(info.url, 0)
+            relative_load = relative.get(info.url, 0.0)
+            score = self.score_endpoint(matched_tokens, prompt_tokens, relative_load)
+            logger.debug(
+                f"loadaware score {info.url}: matched={matched_tokens}/{prompt_tokens} "
+                f"load={self.load_penalty(request_stats, info.url)} "
+                f"rel_load={relative_load:+.3f} score={score:.4f}"
+            )
+            if score > best_score:
+                best_score = score
+                best_url = info.url
+        return best_url
+
+    def instance_map_is_stale(
+        self, endpoints: List[EndpointInfo], layout_info: Dict
+    ) -> bool:
+        """Does the instance_id -> URL bridge still cover what we must score?
+
+        Two ways it goes stale, and a count of entries catches neither, because
+        the bridge only ever grows:
+
+        - an **endpoint we cannot score**: some URL is not a value in the map,
+          so its cache credit would read as 0 whatever it actually holds;
+        - an **unknown holder**: `layout_info` names an instance_id the bridge
+          has never seen — what an engine restart looks like, since the new
+          process registers under a fresh id while the old one lingers here.
+
+        Miss the second and placement silently degenerates to least-loaded for
+        the life of the router, with nothing in the logs to say so.
+        """
+        mapped_urls = set(self.instance_id_to_ip.values())
+        if any(endpoint.url not in mapped_urls for endpoint in endpoints):
+            return True
+        return any(
+            instance_id not in self.instance_id_to_ip for instance_id in layout_info
+        )
+
+    async def refresh_instance_map(
+        self, endpoints: List[EndpointInfo], layout_info: Dict
+    ) -> None:
+        """Populate instance_id -> URL for every endpoint, on demand.
+
+        `KvawareRouter` builds this lazily and only far enough to translate the
+        one instance it already picked; scoring needs the whole bridge.
+        Each rebuild costs one awaited round-trip per endpoint to the Controller
+        (production-stack#1016: this path blocks the event loop), so it must
+        stay a once-per-fleet-change cost, not a per-request one — hence the
+        `instance_map_is_stale` gate rather than an unconditional refresh.
+        """
+        if not self.instance_map_is_stale(endpoints, layout_info):
+            return
+        for endpoint in endpoints:
+            event_id = "QueryInst" + str(uuid.uuid4())
+            query_ip = endpoint.url.split(f":{endpoint.url.split(':')[-1]}")[0].split(
+                "//"
+            )[1]
+            query_message = QueryInstMsg(ip=query_ip, event_id=event_id)
+            endpoint_instance_id = await self.query_manager(query_message)
+            logger.debug(
+                f"Query ip: {query_ip}, return instance id: {endpoint_instance_id}"
+            )
+            self.instance_id_to_ip[endpoint_instance_id.instance_id] = endpoint.url
+        logger.info(f"Instance id to ip mapping: {self.instance_id_to_ip}")
+
+    def tokenize_prompt(
+        self, endpoints: List[EndpointInfo], request_json: Dict
+    ) -> List[int]:
+        """Local-first tokenization with the remote `/tokenize` fallback.
+
+        Verbatim from `KvawareRouter.route_request`; lifted into a method here
+        rather than refactored there, because that class must not change.
+        """
+        try:
+            if self.tokenizer is None:
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    endpoints[0].model_names[0]
+                )
+            return self.tokenizer.encode(request_json.get("prompt", ""))
+        except Exception:
+            remote_url = endpoints[0].url + "/tokenize"
+            headers = {"Content-Type": "application/json"}
+            data = {
+                "model": endpoints[0].model_names[0],
+                "prompt": request_json.get("prompt", ""),
+            }
+            body = requests.post(
+                remote_url, headers=headers, json=data, timeout=10
+            ).json()
+            return body["tokens"]
+
+    def fallback_url(
+        self,
+        endpoints: List[EndpointInfo],
+        request_stats: Dict[str, RequestStats],
+        request: Request,
+        request_json: Dict,
+    ) -> str:
+        """Upstream's no-cache-info route: session hash if any, else lowest QPS."""
+        session_id = self.extract_session_id(request, request_json)
+        logger.debug(f"Fallback to using session id: {session_id}")
+        self._update_hash_ring(endpoints)
+        if session_id is None:
+            return self._qps_routing(endpoints, request_stats)
+        return self.hash_ring.get_node(session_id)
+
+    async def route_request(
+        self,
+        endpoints: List[EndpointInfo],
+        engine_stats: Dict[str, EngineStats],
+        request_stats: Dict[str, RequestStats],
+        request: Request,
+        request_json: Dict,
+    ) -> str:
+        """
+        Route the request to the engine with the best
+        `cache_hit_benefit - beta * relative_load`.
+
+        Args:
+            endpoints (List[EndpointInfo]): The list of engine URLs
+            engine_stats (Dict[str, EngineStats]): The engine stats indicating
+               the 'physical' load of each engine. Unused: it is scrape-lagged,
+               `request_stats` carries the live signal.
+            request_stats (Dict[str, RequestStats]): The request stats
+               indicating the request-level performance of each engine
+            request (Request): The incoming request
+            request_json (Dict): The request body (needed for the prefix match)
+        """
+        token_ids = self.tokenize_prompt(endpoints, request_json)
+
+        event_id = "Lookup" + str(uuid.uuid4())
+        msg = LookupMsg(tokens=token_ids, event_id=event_id)
+        lookup_ret = await self.query_manager(msg)
+        logger.debug(f"Lookup return message: {lookup_ret}")
+        layout_info = getattr(lookup_ret, "layout_info", None) or {}
+
+        if not layout_info:
+            # Nothing cached anywhere — no benefit term to weigh.
+            return self.fallback_url(endpoints, request_stats, request, request_json)
+
+        await self.refresh_instance_map(endpoints, layout_info)
+        url = self.select_url(endpoints, request_stats, layout_info, len(token_ids))
+        if url is None:
+            return self.fallback_url(endpoints, request_stats, request, request_json)
+        logger.info(f"Routing request to {url} found by loadaware router")
+        return url
+
+
 class PrefixAwareRouter(RoutingInterface):
     """
     Route the request to the appropriate engine URL by where the longest
@@ -697,6 +1083,25 @@ def initialize_routing_logic(
             ),
         )
         router.start_kv_manager()
+    elif routing_logic == RoutingLogic.LOADAWARE:
+        # LOADAWARE PATCH: beta is passed through when present; absent, the
+        # router falls back to LOADAWARE_BETA in the environment and then to
+        # the documented default - note `kwargs.get(...)` yields None, so the
+        # default must live in the callee, not in the signature.
+        logger.info("Initializing loadaware routing logic")
+        router = LoadAwareRouter(
+            lmcache_controller_port=kwargs.get("lmcache_controller_port"),
+            session_key=kwargs.get("session_key"),
+            kv_aware_threshold=kwargs.get("kv_aware_threshold"),
+            lmcache_health_check_interval=kwargs.get("lmcache_health_check_interval"),
+            lmcache_worker_timeout=kwargs.get("lmcache_worker_timeout"),
+            lmcache_controller_reply_port=kwargs.get("lmcache_controller_reply_port"),
+            lmcache_controller_heartbeat_port=kwargs.get(
+                "lmcache_controller_heartbeat_port"
+            ),
+            loadaware_beta=kwargs.get("loadaware_beta"),
+        )
+        router.start_kv_manager()
     elif routing_logic == RoutingLogic.PREFIXAWARE:
         logger.info("Initializing prefix-aware routing logic")
         router = PrefixAwareRouter(
@@ -735,6 +1140,7 @@ def get_routing_logic() -> RoutingInterface:
         SessionRouter,
         RoundRobinRouter,
         KvawareRouter,
+        LoadAwareRouter,  # LOADAWARE PATCH
         PrefixAwareRouter,
         DisaggregatedPrefillRouter,
         DisaggregatedPrefillOrchestratedRouter,
@@ -750,6 +1156,7 @@ def cleanup_routing_logic():
         SessionRouter,
         RoundRobinRouter,
         KvawareRouter,
+        LoadAwareRouter,  # LOADAWARE PATCH
         PrefixAwareRouter,
         DisaggregatedPrefillRouter,
         DisaggregatedPrefillOrchestratedRouter,
